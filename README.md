@@ -35,7 +35,7 @@ Upload a CSV, TXT, or Excel file and get instant insights. The app automatically
 ## 🛠️ Technologies Used
 
 -   **Backend**: Python 3, Flask, Pandas
--   **Frontend**: HTML5, Tailwind CSS, Vanilla JavaScript, Chart.js
+-   **Frontend**: HTML5, Tailwind CSS, Vanilla JavaScript, Chart.js, Tabulator (interactive grid)
 -   **Core Libraries**: `chardet` (encoding detection), `openpyxl` (Excel), `xlsxwriter` (Excel export)
 
 ---
@@ -46,7 +46,7 @@ Follow these steps to get the application running on your local machine.
 
 #### 1. **Prerequisites**
 
--   Python 3.7 or newer
+-   Python 3.10–3.12 (Recommended: 3.11 for prebuilt wheels of `pandas`)
 -   `pip` (Python package installer)
 
 #### 2. **Clone the Repository**
@@ -76,12 +76,12 @@ A virtual environment keeps your project's dependencies isolated.
 Install all the required Python libraries.
 
 ```bash
-pip install Flask pandas openpyxl chardet xlsxwriter
+pip install -r requirements.txt
 ```
 
-#### 5. **Run the Application**
+If you are on Python 3.13 and encounter build errors for `pandas`, please use Python 3.11.
 
-Execute the main Python script to start the Flask server.
+#### 5. **Run the Application**
 
 ```bash
 python app.py
@@ -105,8 +105,10 @@ You should now see the DataSnap application interface, ready for you to upload a
 ```
 .
 ├── app.py             # Main Flask backend logic and API routes
-├── index.html         # The complete user interface (HTML, CSS, JS)
+├── templates/
+│   └── index.html     # The complete user interface (HTML, CSS, JS)
 ├── uploads/           # Temporary folder for uploaded files (auto-created)
+├── requirements.txt   # Python dependencies
 └── README.md          # You are here!
 ```
 
@@ -116,8 +118,27 @@ You should now see the DataSnap application interface, ready for you to upload a
 
 -   **Initial Processing**: On upload, the app automatically detects file encoding and applies standard formatting for names, phones, and dates.
 -   **Interactive Filtering**: The `/apply-filters` API endpoint receives filter rules from the frontend, re-processes the original dataset with these new rules, and returns updated statistics and a data preview.
+-   **Filter Types**:
+    -   `remove_duplicates`: Remove exact duplicate rows across all columns.
+    -   `remove_duplicates_subset`: Remove duplicates considering only a subset of columns.
+    -   `remove_junk`: Remove rows containing selected junk values (per-column or across all columns).
+    -   `fuzzy_dedupe`: Remove near-duplicate rows using string similarity (difflib) on a chosen column with a configurable threshold.
+-   **Async Processing**: For large datasets, use the async flow:
+    -   `POST /start-job/<group_id>`: Starts a background cleaning job with current filters.
+    -   `GET /job-status/<job_id>`: Polls job progress and returns the final cleaned preview and stats when complete.
+-   **Removed Rows Review**: The server also returns a small preview of removed rows in the latest action to aid auditability.
 -   **State Management**: All uploaded files and their applied filters are stored in the user's server-side session, allowing for a persistent workflow.
 -   **Export**: The export functionality re-runs the entire cleaning pipeline (initial formatting + user filters) on the original file to ensure the final output is fully processed.
+
+---
+
+## ✨ UX Enhancements
+
+-   **Interactive Data Grid**: Preview is now powered by Tabulator (sortable, filterable, paginated, and movable columns).
+-   **Presets**: Quickly apply common cleaning presets from a dropdown.
+-   **Chart Interactions**: Click the "Duplicate" slice in the Row Quality chart to add a duplicate-removal filter.
+-   **Async Progress**: A progress bar and status text show real-time updates during background cleaning.
+-   **Removed Rows Tab**: See a preview of removed rows for transparency and verification.
 
 ---
 
