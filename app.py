@@ -5,10 +5,18 @@ from flask import Flask, request, render_template, redirect, url_for, session, j
 from werkzeug.utils import secure_filename
 import io
 import chardet # Requires: pip install chardet
+import threading
+import time
+import difflib
+from collections import deque
 
 # --- Configuration ---
 UPLOAD_FOLDER = 'uploads'
 ALLOWED_EXTENSIONS = {'csv', 'xlsx', 'xls', 'txt'} # Added 'txt'
+
+# Simple in-memory job store for async processing
+JOBS = {}
+JOB_LOCK = threading.Lock()
 
 # --- Flask App Initialization ---
 app = Flask(__name__)
@@ -109,6 +117,36 @@ def format_date_columns(df):
     return df
 
 
+def _similarity_ratio(a: str, b: str) -> float:
+    """Compute a normalized similarity ratio using difflib (0..100)."""
+    return difflib.SequenceMatcher(None, a, b).ratio() * 100.0
+
+
+def _apply_fuzzy_dedupe(df: pd.DataFrame, column: str, threshold: float) -> pd.DataFrame:
+    """Remove fuzzy duplicate rows based on similarity of a single column.
+    Keeps the first occurrence as canonical and drops subsequent near-duplicates.
+    """
+    if column not in df.columns:
+        return df
+    values = df[column].fillna('').astype(str).tolist()
+    keep_mask = [True] * len(values)
+    canonicals = []  # queue of representative values to compare against
+    for idx, value in enumerate(values):
+        # Compare against a recent window of canonicals to reduce O(n^2) blowup on large data
+        matched = False
+        for canonical in canonicals:
+            if _similarity_ratio(value, canonical) >= threshold:
+                keep_mask[idx] = False
+                matched = True
+                break
+        if not matched:
+            canonicals.append(value)
+            # Optionally cap canonical list size to limit comparisons, acting as an LRU-like window
+            if len(canonicals) > 5000:
+                canonicals.pop(0)
+    return df[pd.Series(keep_mask, index=df.index)]
+
+
 def _apply_filters_to_df(df, filters):
     """Applies a list of filter dictionaries to a DataFrame."""
     if not filters:
@@ -120,6 +158,21 @@ def _apply_filters_to_df(df, filters):
             filter_type = f.get('type')
             if filter_type == 'remove_duplicates':
                 df_filtered.drop_duplicates(inplace=True)
+            
+            elif filter_type == 'remove_duplicates_subset':
+                columns = f.get('columns', [])
+                if columns == "ALL" or not columns:
+                    df_filtered.drop_duplicates(inplace=True)
+                else:
+                    valid_cols = [c for c in columns if c in df_filtered.columns]
+                    if valid_cols:
+                        df_filtered.drop_duplicates(subset=valid_cols, inplace=True)
+            
+            elif filter_type == 'fuzzy_dedupe':
+                column = f.get('column')
+                threshold = float(f.get('threshold', 90))
+                if column and column in df_filtered.columns:
+                    df_filtered = _apply_fuzzy_dedupe(df_filtered, column, threshold)
             
             elif filter_type == 'remove_junk':
                 columns = f.get('columns', [])
@@ -329,6 +382,14 @@ def apply_filters(group_id):
         valid_cells = total_cells - missing_cells
         preview_df = df_filtered.head()
 
+        # Compute removed rows preview for UX (first 10)
+        removed_df = df.loc[~df.index.isin(df_filtered.index)]
+        removed_preview = {
+            "columns": removed_df.columns.tolist(),
+            "data": removed_df.head(10).fillna('').values.tolist(),
+            "count": int(removed_df.shape[0])
+        }
+
         response_data = {
             "status": "success",
             "rows": total_rows, "columns": df_filtered.shape[1],
@@ -342,7 +403,8 @@ def apply_filters(group_id):
                 "total_rows": total_rows, "unique_rows": unique_rows,
                 "duplicate_rows": duplicate_rows, "total_cells": total_cells,
                 "valid_cells": valid_cells, "missing_cells": missing_cells
-            }
+            },
+            "removed_preview": removed_preview
         }
         return jsonify(response_data)
 
@@ -417,6 +479,107 @@ def export_file(group_id, file_format):
     except Exception as e:
         print(f"Error exporting file: {e}")
         return f"Could not export file due to an error: {e}", 500
+
+
+def _run_cleaning_job(job_id: str, filepath: str, filename: str, encoding: str, filters: list):
+    def update(progress: int, message: str):
+        with JOB_LOCK:
+            JOBS[job_id]['progress'] = progress
+            JOBS[job_id]['message'] = message
+    try:
+        update(5, 'Loading file...')
+        time.sleep(0.05)
+        ext = filename.rsplit('.', 1)[1].lower()
+        if ext in ['csv', 'txt']:
+            df = pd.read_csv(filepath, encoding=encoding)
+        else:
+            df = pd.read_excel(filepath)
+
+        update(20, 'Formatting names, phones, dates...')
+        df = process_name_column(df)
+        df = format_phone_columns(df)
+        df = format_date_columns(df)
+        time.sleep(0.05)
+
+        update(40, 'Applying filters...')
+        df_filtered = _apply_filters_to_df(df, filters)
+        time.sleep(0.05)
+
+        update(70, 'Computing statistics...')
+        total_rows = df_filtered.shape[0]
+        duplicate_rows = int(df_filtered.duplicated().sum())
+        unique_rows = total_rows - duplicate_rows
+        total_cells = df_filtered.shape[0] * df_filtered.shape[1]
+        missing_cells = int(df_filtered.isnull().sum().sum())
+        valid_cells = total_cells - missing_cells
+        preview_df = df_filtered.head()
+
+        removed_df = df.loc[~df.index.isin(df_filtered.index)]
+        removed_preview = {
+            "columns": removed_df.columns.tolist(),
+            "data": removed_df.head(10).fillna('').values.tolist(),
+            "count": int(removed_df.shape[0])
+        }
+
+        result = {
+            "status": "success",
+            "rows": total_rows, "columns": df_filtered.shape[1],
+            "missing_values": missing_cells, 
+            "duplicate_rows": duplicate_rows,
+            "preview": {
+                "columns": preview_df.columns.tolist(),
+                "data": preview_df.fillna('').values.tolist()
+            },
+            "quality_stats": {
+                "total_rows": total_rows, "unique_rows": unique_rows,
+                "duplicate_rows": duplicate_rows, "total_cells": total_cells,
+                "valid_cells": valid_cells, "missing_cells": missing_cells
+            },
+            "removed_preview": removed_preview
+        }
+
+        update(95, 'Finalizing...')
+        time.sleep(0.05)
+        with JOB_LOCK:
+            JOBS[job_id]['status'] = 'completed'
+            JOBS[job_id]['progress'] = 100
+            JOBS[job_id]['result'] = result
+            JOBS[job_id]['message'] = 'Completed'
+    except Exception as e:
+        with JOB_LOCK:
+            JOBS[job_id]['status'] = 'failed'
+            JOBS[job_id]['message'] = str(e)
+
+
+@app.route('/start-job/<group_id>', methods=['POST'])
+def start_job(group_id):
+    if 'groups' not in session or group_id not in session['groups']:
+        return jsonify({'status': 'error', 'message': 'Group not found.'}), 404
+    try:
+        req = request.get_json() or {}
+        filters = req.get('filters', [])
+        group_data = session['groups'][group_id]
+        filename = group_data['filename']
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        encoding = group_data.get('encoding', 'utf-8')
+
+        job_id = f"job_{int(time.time()*1000)}_{re.sub(r'[^a-zA-Z0-9]', '', group_id)[:24]}"
+        with JOB_LOCK:
+            JOBS[job_id] = { 'status': 'running', 'progress': 0, 'message': 'Starting...', 'result': None }
+        t = threading.Thread(target=_run_cleaning_job, args=(job_id, filepath, filename, encoding, filters), daemon=True)
+        t.start()
+        return jsonify({ 'status': 'started', 'job_id': job_id })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+@app.route('/job-status/<job_id>', methods=['GET'])
+def job_status(job_id):
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+    if not job:
+        return jsonify({'status': 'error', 'message': 'Job not found.'}), 404
+    return jsonify({ 'status': job['status'], 'progress': job['progress'], 'message': job['message'], 'result': job.get('result') })
 
 
 # --- Application Entry Point ---
